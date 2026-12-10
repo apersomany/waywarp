@@ -46,7 +46,7 @@ Setup expands ordered `--via` entries only when reached. Each entry yields a dir
 
 A persistent `warp-cli --listen status` process reports connection changes. The data plane also observes QUIC handshakes without decrypting traffic. Handshake activity, path changes, CLI events, and bridge link changes invalidate verification, even if WARP still reports connected or reuses a connection-ID routing prefix.
 
-A background worker verifies pending generations. Until a current result is published, a connected tunnel is degraded rather than inheriting earlier healthy status. A location mismatch repeats bootstrap unless disabled. See [regions and relays](regions.md) for migration behavior and the store-wide Mudfish authentication limit.
+A background worker verifies pending generations. Until a current result is published, a connected tunnel is degraded rather than inheriting earlier healthy status. If `warp-svc` gives up and enters its idle `unable to connect` state, the worker retries reconnecting with bounded backoff before verifying again. A location mismatch repeats bootstrap unless disabled. See [regions and relays](regions.md) for migration behavior and the store-wide Mudfish authentication limit.
 
 ## Bridge updates and cleanup
 

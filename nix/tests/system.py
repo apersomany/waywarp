@@ -229,6 +229,36 @@ def check_bridge_reconciliation() -> None:
         )
         assert_bridge_return_routes()
 
+    with subtest("an idle unable-to-connect daemon recovers automatically after retries"):
+        machine.wait_until_succeeds(
+            'waywarp status tokyo --json | grep -F \'"state":"connected"\'',
+            timeout=45,
+        )
+        before_pid = machine.succeed(
+            "systemctl show waywarp-tokyo.service -p MainPID --value"
+        ).strip()
+        machine.succeed("echo 1 > /run/waywarp/2/daemon/fail_connects")
+        machine.succeed(TOKYO_NAMESPACE + "ip link delete CloudflareWARP")
+        machine.succeed("echo Unable > /run/waywarp/2/daemon/state")
+        machine.wait_until_succeeds(
+            '(waywarp status tokyo --json || true) | grep -F \'"state":"unable"\'',
+            timeout=15,
+        )
+        # First retry fails and backs off; the next succeeds without restarting the service.
+        machine.wait_until_succeeds(
+            'waywarp status tokyo --json | grep -F \'"state":"connected"\'',
+            timeout=60,
+        )
+        machine.succeed("grep -Fx 0 /run/waywarp/2/daemon/fail_connects")
+        machine.succeed("rm -f /run/waywarp/2/daemon/fail_connects")
+        after_pid = machine.succeed(
+            "systemctl show waywarp-tokyo.service -p MainPID --value"
+        ).strip()
+        assert before_pid == after_pid, (before_pid, after_pid)
+        for family in ["-4", "-6"]:
+            assert_warp_route(family)
+        assert_bridge_return_routes()
+
     with subtest("kernel link changes repair the bridge without a CLI reconnect"):
         machine.succeed(TOKYO_NAMESPACE + "ip link delete CloudflareWARP")
         # Link absence past the fallback interval must degrade health, not kill the service.

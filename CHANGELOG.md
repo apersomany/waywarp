@@ -4,6 +4,10 @@ Changes are listed here using [Keep a Changelog](https://keepachangelog.com/en/1
 
 ## Unreleased
 
+### Fixed
+
+- Instances recover automatically when `warp-svc` gives up and sits idle in its `unable to connect` state after a network outage, retrying reconnects with bounded backoff instead of looping on failed location verification, then verifying locations and rebootstrapping if needed.
+
 ## 0.1.4
 
 ### Fixed

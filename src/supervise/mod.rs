@@ -442,11 +442,12 @@ fn recheck_on_reconnect(supervisor: &Arc<Supervisor>, stop: &Stopper) -> Result<
         .name("recheck".into())
         .spawn(move || {
             let observer = &supervisor.dataplane.observer;
+            let mut backoff = bootstrap::Backoff::default();
             while !observer.stopped() {
                 let Some(generation) = observer.pending(Duration::from_secs(3600)) else {
                     continue;
                 };
-                if let Err(error) = bootstrap::recheck(&supervisor) {
+                if let Err(error) = bootstrap::recheck(&supervisor, &mut backoff) {
                     failed.request(Stop::Failed(error));
                     return;
                 }

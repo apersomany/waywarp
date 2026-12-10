@@ -15,6 +15,50 @@ const CONNECT: Duration = Duration::from_secs(45);
 const PROBE: Duration = Duration::from_secs(15);
 const QUIET: Duration = Duration::from_millis(250);
 const RETRY: Duration = Duration::from_millis(100);
+const RECONNECT_INITIAL: Duration = Duration::from_secs(5);
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Health {
+    Healthy,
+    Pending,
+    Unable,
+}
+
+#[derive(Debug)]
+pub(super) struct Backoff {
+    initial: Duration,
+    max: Duration,
+    next: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self::new(RECONNECT_INITIAL, RECONNECT_MAX)
+    }
+}
+
+impl Backoff {
+    fn new(initial: Duration, max: Duration) -> Self {
+        Self {
+            initial,
+            max,
+            next: initial,
+        }
+    }
+
+    fn delay(&self) -> Duration {
+        self.next
+    }
+
+    fn advance(&mut self) {
+        self.next = self.next.saturating_mul(2).min(self.max);
+    }
+
+    fn reset(&mut self) {
+        self.next = self.initial;
+    }
+}
 
 pub(super) struct Verified {
     pub locations: Locations,
@@ -201,7 +245,15 @@ fn inspect_stable(supervisor: &Supervisor, migrated: bool) -> Result<Verified> {
         QUIET,
         || {
             let (state, sequence) = supervisor.monitor.snapshot();
-            state == State::Connected && sequence == observer.generation().control
+            if sequence != observer.generation().control {
+                Health::Pending
+            } else if state == State::Connected {
+                Health::Healthy
+            } else if state == State::Unable {
+                Health::Unable
+            } else {
+                Health::Pending
+            }
         },
         |deadline, generation| {
             if !supervisor.reconcile_bridge()? {
@@ -233,7 +285,7 @@ fn verify_generation<T>(
     observer: &Observer,
     timeout: Duration,
     quiet: Duration,
-    healthy: impl Fn() -> bool,
+    health: impl Fn() -> Health,
     inspect: impl Fn(Instant, Generation) -> Result<T>,
 ) -> Result<(T, Generation)> {
     let deadline = Instant::now() + timeout;
@@ -247,28 +299,30 @@ fn verify_generation<T>(
             return Err(failure.context("tunnel verification timed out"));
         }
         let generation = observer.generation();
-        if healthy() {
-            match inspect(deadline, generation) {
+        match health() {
+            Health::Unable => bail!("WARP is unable to connect"),
+            Health::Healthy => match inspect(deadline, generation) {
                 Ok(value) => {
                     if observer.generation() != generation {
                         failure = anyhow::anyhow!("WARP changed while verifying the tunnel");
                         continue;
                     }
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    if healthy()
+                    if health() == Health::Healthy
                         && !remaining.is_zero()
                         && remaining >= quiet
                         && !observer.wait_change(generation, quiet)
                         && !observer.stopped()
                         && observer.generation() == generation
-                        && healthy()
+                        && health() == Health::Healthy
                     {
                         return Ok((value, generation));
                     }
                     failure = anyhow::anyhow!("WARP changed while verifying the tunnel");
                 }
                 Err(error) => failure = error,
-            }
+            },
+            Health::Pending => {}
         }
         observer.wait_change(
             generation,
@@ -311,17 +365,71 @@ fn inspect(supervisor: &Supervisor, deadline: Instant) -> Result<Locations> {
     ))
 }
 
+// When warp-svc gives up and enters `State::Unable`, it stays idle inside the isolated namespace
+// until told to reconnect. Retry reconnecting with bounded backoff so transient outages recover
+// without tearing down the instance or burning relay attempts before the uplink returns.
+fn reconnect_if_unable(
+    observer: &Observer,
+    state: impl Fn() -> (State, u64),
+    backoff: &mut Backoff,
+    reconnect: impl FnOnce() -> Result<()>,
+) -> bool {
+    let generation = observer.generation();
+    let (current, sequence) = state();
+    if current != State::Unable || sequence != generation.control {
+        return false;
+    }
+    let delay = backoff.delay();
+    warn!(
+        retry_in = ?delay,
+        "WARP is unable to connect; retrying reconnect"
+    );
+    if observer.wait_change(generation, delay) || observer.stopped() {
+        return true;
+    }
+    let (current, sequence) = state();
+    if current != State::Unable || sequence != observer.generation().control {
+        return true;
+    }
+    match reconnect() {
+        Ok(()) => info!("WARP reconnected; verifying locations"),
+        Err(_) if observer.stopped() => {}
+        Err(error) => {
+            backoff.advance();
+            warn!("reconnecting WARP failed; will retry: {error:#}");
+        }
+    }
+    true
+}
+
 // Refreshes the locations after a reconnect and rebootstraps only when a required field no longer
 // matches.
-pub(super) fn recheck(supervisor: &Supervisor) -> Result<()> {
+pub(super) fn recheck(supervisor: &Supervisor, backoff: &mut Backoff) -> Result<()> {
+    let observer = &supervisor.dataplane.observer;
+    if reconnect_if_unable(
+        observer,
+        || supervisor.monitor.snapshot(),
+        backoff,
+        || {
+            supervisor.private.run(|| {
+                warp::disconnect(&supervisor.monitor, observer)?;
+                warp::connect(&supervisor.monitor, supervisor.proxy(), CONNECT, observer)?;
+                Ok(())
+            })
+        },
+    ) {
+        return Ok(());
+    }
     let verified = match inspect_stable(supervisor, false) {
         Ok(verified) => verified,
-        Err(_) if supervisor.dataplane.observer.stopped() => return Ok(()),
+        Err(_) if observer.stopped() => return Ok(()),
+        Err(_) if supervisor.monitor.state() == State::Unable => return Ok(()),
         Err(error) => {
             warn!("reading locations failed; verification remains pending: {error:#}");
             return Ok(());
         }
     };
+    backoff.reset();
     let mismatch = supervisor.plan.location.check(&verified.locations).err();
     if !supervisor.publish(verified, mismatch.is_none(), None) {
         return Ok(());
@@ -362,7 +470,7 @@ mod tests {
             &observer,
             Duration::from_secs(1),
             Duration::ZERO,
-            || true,
+            || Health::Healthy,
             |_, _| {
                 calls.set(calls.get() + 1);
                 if calls.get() == 1 {
@@ -386,7 +494,7 @@ mod tests {
             &observer,
             Duration::from_millis(10),
             Duration::ZERO,
-            || true,
+            || Health::Healthy,
             |_, _| bail!("probe failed"),
         );
         assert!(result.is_err());
@@ -396,14 +504,14 @@ mod tests {
     #[test]
     fn successful_probes_do_not_override_daemon_health() {
         let observer = Observer::default();
-        let healthy = std::cell::Cell::new(true);
+        let healthy = std::cell::Cell::new(Health::Healthy);
         let result = verify_generation(
             &observer,
             Duration::from_millis(10),
             Duration::ZERO,
             || healthy.get(),
             |_, _| {
-                healthy.set(false);
+                healthy.set(Health::Pending);
                 Ok(())
             },
         );
@@ -417,13 +525,94 @@ mod tests {
             &observer,
             Duration::from_secs(1),
             Duration::ZERO,
-            || true,
+            || Health::Healthy,
             |_, _| {
                 observer.stop();
                 Ok(())
             },
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn unable_state_stops_verification_without_waiting_for_timeout() {
+        let observer = Observer::default();
+        let started = Instant::now();
+        let result = verify_generation::<()>(
+            &observer,
+            Duration::from_secs(30),
+            Duration::ZERO,
+            || Health::Unable,
+            |_, _| unreachable!("unable state must not probe"),
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("unable to connect")
+        );
+    }
+
+    #[test]
+    fn reconnect_if_unable_retries_with_bounded_backoff_and_ignores_other_states() {
+        let observer = Observer::default();
+        let mut backoff = Backoff::new(Duration::from_millis(5), Duration::from_millis(15));
+        let attempts = std::cell::Cell::new(0);
+
+        // Manual disconnect must not trigger reconnect.
+        observer.control_changed();
+        assert!(!reconnect_if_unable(
+            &observer,
+            || (State::Disconnected, observer.generation().control),
+            &mut backoff,
+            || {
+                attempts.set(attempts.get() + 1);
+                Ok(())
+            },
+        ));
+        assert_eq!(attempts.get(), 0);
+
+        // Failed reconnects advance backoff up to the configured cap.
+        for expected in [
+            Duration::from_millis(10),
+            Duration::from_millis(15),
+            Duration::from_millis(15),
+        ] {
+            assert!(reconnect_if_unable(
+                &observer,
+                || (State::Unable, observer.generation().control),
+                &mut backoff,
+                || {
+                    attempts.set(attempts.get() + 1);
+                    bail!("still unreachable")
+                },
+            ));
+            assert_eq!(backoff.delay(), expected);
+        }
+        assert_eq!(attempts.get(), 3);
+
+        // A state change during backoff cancels the pending reconnect.
+        let waiter = observer.clone();
+        let notify = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            waiter.control_changed();
+        });
+        let mut long_backoff = Backoff::new(Duration::from_secs(30), Duration::from_secs(30));
+        assert!(reconnect_if_unable(
+            &observer,
+            || (State::Unable, observer.generation().control),
+            &mut long_backoff,
+            || {
+                attempts.set(attempts.get() + 1);
+                Ok(())
+            },
+        ));
+        notify.join().unwrap();
+        assert_eq!(attempts.get(), 3);
+
+        backoff.reset();
+        assert_eq!(backoff.delay(), Duration::from_millis(5));
     }
 
     #[test]

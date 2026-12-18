@@ -4,7 +4,9 @@ use crate::dataplane::Observer;
 use crate::protocol::{Access, Plan};
 use crate::sandbox::Private;
 use anyhow::{Context, Result};
+use nix::poll::{PollFd, PollFlags, poll};
 use nix::sys::inotify::{AddWatchFlags, InitFlags, Inotify};
+use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -113,6 +115,15 @@ pub(super) fn watch(
         .name("bridge".into())
         .spawn(move || {
             let bridge = supervisor.bridge.as_ref().unwrap();
+            let link_fd = match bridge.links.lock().unwrap().as_fd().try_clone_to_owned() {
+                Ok(fd) => fd,
+                Err(error) => {
+                    failed.request(Stop::Failed(
+                        anyhow::Error::new(error).context("duplicating WARP link event socket"),
+                    ));
+                    return;
+                }
+            };
             let mut last = Instant::now();
             // Re-snapshot after installing the file watch, with the same retry policy used for
             // subsequent events if WARP recreates its link while the watcher starts.
@@ -161,7 +172,20 @@ pub(super) fn watch(
                     initial = false;
                     last = Instant::now();
                 }
-                thread::sleep(Duration::from_millis(250));
+                let wait_ms: u16 = if failed_since.is_some() { 250 } else { 500 };
+                let mut fds = [
+                    PollFd::new(watcher.as_fd(), PollFlags::POLLIN),
+                    PollFd::new(link_fd.as_fd(), PollFlags::POLLIN),
+                ];
+                match poll(&mut fds, wait_ms) {
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                    Err(error) => {
+                        failed.request(Stop::Failed(
+                            anyhow::Error::new(error).context("waiting for bridge events"),
+                        ));
+                        return;
+                    }
+                }
             }
         })?;
     Ok(Some(owner))

@@ -47,6 +47,12 @@ impl Listener {
     }
 }
 
+impl AsFd for Listener {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
 // SOCK_SEQPACKET keeps message boundaries like datagrams but reports peer death as EOF.
 pub struct Channel(UnixStream);
 
@@ -134,7 +140,7 @@ impl Channel {
                     && (*header).cmsg_type == libc::SCM_RIGHTS
                 {
                     let control_length: usize = (*header).cmsg_len as _;
-                    let count = (control_length - libc::CMSG_LEN(0) as usize)
+                    let count = control_length.saturating_sub(libc::CMSG_LEN(0) as usize)
                         / std::mem::size_of::<RawFd>();
                     let rights =
                         std::slice::from_raw_parts(libc::CMSG_DATA(header).cast::<RawFd>(), count);

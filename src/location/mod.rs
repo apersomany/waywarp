@@ -171,7 +171,11 @@ impl Constraints {
         }
         let probe = |probe: &Option<Probe>| probe.as_ref().map(|probe| probe.colo.clone());
         for (field, expected, actual) in [
-            ("edge", &self.edge, Some(locations.edge.clone())),
+            (
+                "edge",
+                &self.edge,
+                (!locations.edge.is_empty()).then(|| locations.edge.clone()),
+            ),
             ("probe4", &self.probe4, probe(&locations.probe4)),
             ("probe6", &self.probe6, probe(&locations.probe6)),
         ] {
@@ -258,5 +262,15 @@ mod tests {
         assert!(check("geo4=US/Seattle").is_err());
         assert!(check("geo6=US").is_err());
         assert!(check("probe4=LAX").is_err());
+        let empty = Locations::default();
+        assert_eq!(
+            "edge=NRT"
+                .parse::<Constraints>()
+                .unwrap()
+                .check(&empty)
+                .unwrap_err()
+                .to_string(),
+            "edge is unavailable, not NRT"
+        );
     }
 }

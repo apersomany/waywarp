@@ -98,7 +98,11 @@ fn private_directory(path: &Path) -> Result<()> {
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let temporary = path.with_extension(format!("{}.{nonce}.new", std::process::id()));
+    let name = path
+        .file_name()
+        .context("file has no name")?
+        .to_string_lossy();
+    let temporary = path.with_file_name(format!("{name}.{}.{nonce}.new", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

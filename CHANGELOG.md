@@ -4,9 +4,18 @@ Changes are listed here using [Keep a Changelog](https://keepachangelog.com/en/1
 
 ## Unreleased
 
+## 0.1.5
+
+### Changed
+
+- The control listener and bridge event watcher wait with `poll()` on their sockets instead of fixed sleep intervals.
+
 ### Fixed
 
-- Instances recover automatically when `warp-svc` gives up and sits idle in its `unable to connect` state after a network outage, retrying reconnects with bounded backoff instead of looping on failed location verification, then verifying locations and rebootstrapping if needed.
+- Instances recover automatically when `warp-svc` gives up and sits idle in its `unable to connect` state after a network outage, retrying reconnects with bounded backoff instead of looping on failed location verification, then verifying locations and rebootstrapping if needed ([#3](https://github.com/apersomany/waywarp/pull/3)).
+- Bootstrap failure summaries retain recent plausible-relay failures alongside the most recent deferred failure instead of hiding them when more than three attempts fail.
+- Broken UDP flows close immediately on non-transient receive errors instead of waiting for the idle sweep, partial TCP splice registration failures deregister the first socket, and registration checks for cancellation before spawning `warp-svc`.
+- Location mismatch errors report an empty edge as `unavailable`, `atomic_write` preserves existing filename extensions on temporary files, and IPC control-message length decoding guards against underflow.
 
 ## 0.1.4
 

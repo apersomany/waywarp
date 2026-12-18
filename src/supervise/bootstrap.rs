@@ -21,6 +21,11 @@ pub(super) struct Verified {
     pub generation: Generation,
 }
 
+struct AttemptFailure {
+    deferred: bool,
+    message: String,
+}
+
 pub(super) fn bootstrap(supervisor: &Supervisor, report: Report) -> Result<()> {
     let plan = &supervisor.plan;
     let mut entries = via::expand(&plan.via, &plan.credentials, plan.mudfish_port);
@@ -39,7 +44,10 @@ pub(super) fn bootstrap(supervisor: &Supervisor, report: Report) -> Result<()> {
                     route: entry.to_string(),
                     failure: Failure::from(&error),
                 });
-                failures.push(format!("{entry}: {error:#}"));
+                failures.push(AttemptFailure {
+                    deferred: false,
+                    message: format!("{entry}: {error:#}"),
+                });
                 continue;
             }
         };
@@ -54,7 +62,7 @@ pub(super) fn bootstrap(supervisor: &Supervisor, report: Report) -> Result<()> {
 fn attempt_routes(
     supervisor: &Supervisor,
     routes: Vec<Route>,
-    failures: &mut Vec<String>,
+    failures: &mut Vec<AttemptFailure>,
     report: Report,
 ) -> Result<bool> {
     let plan = &supervisor.plan;
@@ -65,7 +73,7 @@ fn attempt_routes(
         }
         match route {
             Route::Relay(relay) => relays.push(relay),
-            Route::Direct => return Ok(attempt(supervisor, &route, failures, report)),
+            Route::Direct => return Ok(attempt(supervisor, &route, false, failures, report)),
         }
     }
     let mut deferred = Vec::new();
@@ -85,7 +93,10 @@ fn attempt_routes(
                     relay: relay.label.clone(),
                     failure: Failure::from(&error),
                 });
-                failures.push(format!("via {}: {error:#}", relay.label));
+                failures.push(AttemptFailure {
+                    deferred: false,
+                    message: format!("via {}: {error:#}", relay.label),
+                });
                 continue;
             }
         };
@@ -102,7 +113,7 @@ fn attempt_routes(
             deferred.push((ping.rtt, relay));
             continue;
         }
-        if attempt(supervisor, &Route::Relay(relay), failures, report) {
+        if attempt(supervisor, &Route::Relay(relay), false, failures, report) {
             return Ok(true);
         }
     }
@@ -111,15 +122,36 @@ fn attempt_routes(
         if supervisor.dataplane.observer.stopped() {
             bail!("bootstrap was cancelled");
         }
-        if attempt(supervisor, &Route::Relay(relay), failures, report) {
+        if attempt(supervisor, &Route::Relay(relay), true, failures, report) {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn connection_failure(failures: &[String]) -> anyhow::Error {
-    let omitted = failures.len().saturating_sub(3);
+fn connection_failure(failures: &[AttemptFailure]) -> anyhow::Error {
+    const LIMIT: usize = 3;
+    let shown: Vec<&AttemptFailure> = if failures.len() <= LIMIT {
+        failures.iter().collect()
+    } else {
+        let primary: Vec<_> = failures
+            .iter()
+            .filter(|failure| !failure.deferred)
+            .collect();
+        let deferred: Vec<_> = failures.iter().filter(|failure| failure.deferred).collect();
+        if primary.is_empty() || deferred.is_empty() {
+            failures[failures.len() - LIMIT..].iter().collect()
+        } else {
+            let primary_count = primary.len().min(LIMIT - 1);
+            let deferred_count = (LIMIT - primary_count).min(deferred.len());
+            primary[primary.len() - primary_count..]
+                .iter()
+                .chain(&deferred[deferred.len() - deferred_count..])
+                .copied()
+                .collect()
+        }
+    };
+    let omitted = failures.len().saturating_sub(shown.len());
     let mut message = format!(
         "could not connect through any route ({} failed {})",
         failures.len(),
@@ -129,9 +161,9 @@ fn connection_failure(failures: &[String]) -> anyhow::Error {
             "attempts"
         },
     );
-    for failure in &failures[omitted..] {
+    for failure in shown {
         message.push('\n');
-        message.push_str(failure);
+        message.push_str(&failure.message);
     }
     if omitted > 0 {
         message.push_str(&format!(
@@ -144,7 +176,8 @@ fn connection_failure(failures: &[String]) -> anyhow::Error {
 fn attempt(
     supervisor: &Supervisor,
     route: &Route,
-    failures: &mut Vec<String>,
+    deferred: bool,
+    failures: &mut Vec<AttemptFailure>,
     report: Report,
 ) -> bool {
     report(Progress::Connecting {
@@ -163,7 +196,10 @@ fn attempt(
                 route: route.to_string(),
                 failure: Failure::from(&error),
             });
-            failures.push(format!("{route}: {error:#}"));
+            failures.push(AttemptFailure {
+                deferred,
+                message: format!("{route}: {error:#}"),
+            });
             false
         }
     }
@@ -429,12 +465,45 @@ mod tests {
     #[test]
     fn connection_failure_is_bounded_and_lists_recent_routes_on_separate_lines() {
         let failures = (0..5)
-            .map(|index| format!("route {index}: refused"))
+            .map(|index| AttemptFailure {
+                deferred: false,
+                message: format!("route {index}: refused"),
+            })
             .collect::<Vec<_>>();
         let message = connection_failure(&failures).to_string();
         assert!(message.starts_with("could not connect through any route (5 failed attempts)\nroute 2: refused\nroute 3: refused\nroute 4: refused\n"));
         assert!(!message.contains("route 0"));
         assert!(message.contains("2 earlier failures omitted"));
         assert!(message.contains("WAYWARP_LOG=debug"));
+
+        let mixed = vec![
+            AttemptFailure {
+                deferred: false,
+                message: "plausible 0: mismatch".into(),
+            },
+            AttemptFailure {
+                deferred: false,
+                message: "plausible 1: timeout".into(),
+            },
+            AttemptFailure {
+                deferred: false,
+                message: "plausible 2: refused".into(),
+            },
+            AttemptFailure {
+                deferred: true,
+                message: "deferred 0: wrong colo".into(),
+            },
+            AttemptFailure {
+                deferred: true,
+                message: "deferred 1: wrong colo".into(),
+            },
+        ];
+        let message = connection_failure(&mixed).to_string();
+        assert!(message.contains("plausible 1: timeout\n"));
+        assert!(message.contains("plausible 2: refused\n"));
+        assert!(message.contains("deferred 1: wrong colo\n"));
+        assert!(!message.contains("plausible 0"));
+        assert!(!message.contains("deferred 0"));
+        assert!(message.contains("2 earlier failures omitted"));
     }
 }

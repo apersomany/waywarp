@@ -71,6 +71,7 @@ let
             if [ "$current" != "$previous" ]; then
               case "$current" in
                 Connected) echo '{"status":"Connected","reason":"NetworkHealthy"}' ;;
+                Unable) echo '{"status":"Unable","reason":"HappyEyeballsFailed"}' ;;
                 *) echo '{"status":"Disconnected","reason":"Manual"}' ;;
               esac
               previous=$current
@@ -88,8 +89,23 @@ let
           ;;
         *" settings "*) echo '{"settings":{"operation_mode":"warp","warp_tunnel_protocol":"MASQUE"}}' ;;
         *" tunnel stats "*) echo '{"warp_is_on":true,"protocol":"MASQUE","edge":{"colo":"TST"}}' ;;
-        *" disconnect "*) echo Disconnected > "$state" ;;
+        *" disconnect "*)
+          if [ "$(cat "$state" 2>/dev/null || true)" != "Unable" ]; then
+            echo Disconnected > "$state"
+          fi
+          ;;
         *" connect "*)
+          fail=/run/cloudflare-warp/fail_connects
+          if [ -f "$fail" ]; then
+            remaining=$(cat "$fail" 2>/dev/null || echo 0)
+            if [ "$remaining" -gt 0 ] 2>/dev/null; then
+              echo $((remaining - 1)) > "$fail"
+              echo Disconnected > "$state"
+              sleep 0.2
+              echo Unable > "$state"
+              exit 0
+            fi
+          fi
           # Like warp-svc, recreate the link on every connect, dropping the routes through it.
           ip link del CloudflareWARP 2>/dev/null || true
           ip link add CloudflareWARP mtu 1280 type dummy && ip link set CloudflareWARP up

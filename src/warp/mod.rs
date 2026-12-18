@@ -131,15 +131,16 @@ pub fn connect(
 ) -> Result<String> {
     let since = monitor.sequence();
     cli(&["connect"], observer)?;
-    if monitor
-        .wait(since, timeout, |state| *state == State::Connected)
-        .is_none()
-    {
-        bail!(
+    match monitor.wait(since, timeout, |state| {
+        matches!(state, State::Connected | State::Unable)
+    }) {
+        Some(State::Connected) => {}
+        Some(state) => bail!("WARP is {state}"),
+        None => bail!(
             "no connection within {} s (last state: {})",
             timeout.as_secs(),
             monitor.state()
-        );
+        ),
     }
     // The proxy port can open slightly after WARP reports the tunnel.
     let deadline = Instant::now() + Duration::from_secs(5);

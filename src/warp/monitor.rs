@@ -194,13 +194,13 @@ impl Monitor {
         self.snapshot().1
     }
 
-    // Blocks until an event after `since` satisfies `done`, returning its sequence number.
+    // Blocks until an event after `since` satisfies `done`, returning its state.
     pub fn wait(
         &self,
         since: u64,
         timeout: Duration,
         done: impl Fn(&State) -> bool,
-    ) -> Option<u64> {
+    ) -> Option<State> {
         let (shared, changed) = &*self.shared;
         let deadline = Instant::now() + timeout;
         let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -209,7 +209,7 @@ impl Monitor {
                 return None;
             }
             if shared.sequence > since && done(&shared.state) {
-                return Some(shared.sequence);
+                return Some(shared.state);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -303,5 +303,19 @@ mod tests {
             Some(State::Unable)
         );
         assert_eq!(parse(r#"{"update":"SettingsUpdated"}"#), None);
+    }
+
+    #[test]
+    fn wait_returns_the_matched_state() {
+        let monitor = Monitor::new(|| {});
+        monitor.publish(State::Connecting);
+        let since = monitor.sequence();
+        monitor.publish(State::Unable);
+        assert_eq!(
+            monitor.wait(since, Duration::ZERO, |state| {
+                matches!(state, State::Connected | State::Unable)
+            }),
+            Some(State::Unable)
+        );
     }
 }

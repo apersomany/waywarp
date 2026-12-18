@@ -149,8 +149,18 @@ impl Splices {
             connected: false,
         };
         let interest = Interest::READABLE | Interest::WRITABLE;
-        for (side, socket) in splice.sockets.iter_mut().enumerate() {
-            registry.register(socket, Token(self.base + key * 2 + side), interest)?;
+        if let Err(error) =
+            registry.register(&mut splice.sockets[0], Token(self.base + key * 2), interest)
+        {
+            return Err(error.into());
+        }
+        if let Err(error) = registry.register(
+            &mut splice.sockets[1],
+            Token(self.base + key * 2 + 1),
+            interest,
+        ) {
+            let _ = registry.deregister(&mut splice.sockets[0]);
+            return Err(error.into());
         }
         entry.insert(splice);
         Ok(())

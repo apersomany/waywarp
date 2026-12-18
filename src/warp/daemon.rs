@@ -145,6 +145,9 @@ pub fn registered() -> bool {
 // Registration needs TCP, which the private namespace cannot reach, so it runs on the host network.
 pub fn register(accept_tos: bool, observer: &Observer) -> Result<()> {
     super::require_consent(accept_tos)?;
+    if observer.stopped() {
+        bail!("registration was cancelled");
+    }
     let mut daemon = spawn(true)?;
     let result = wait_ready(|| {
         if observer.stopped() {

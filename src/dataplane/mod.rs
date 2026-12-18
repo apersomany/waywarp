@@ -231,7 +231,7 @@ fn run(
                     }
                 }
                 token if flows.owns(token) => flows
-                    .socket_ready(token)
+                    .socket_ready(registry, token)
                     .context("writing the private uplink")?,
                 token if splices.owns(token) => {
                     splices.ready(registry, token, || observer.stopped())

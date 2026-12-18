@@ -382,7 +382,7 @@ impl Flows {
         }
     }
 
-    pub fn socket_ready(&mut self, token: Token) -> std::io::Result<()> {
+    pub fn socket_ready(&mut self, registry: &Registry, token: Token) -> std::io::Result<()> {
         let offset = token.0 - self.base;
         let (index, relayed) = (offset / 2, offset % 2 == 1);
         let Some(flow) = self.slab.get_mut(index) else {
@@ -413,6 +413,7 @@ impl Flows {
                 }
                 Err(error) => {
                     debug!(destination = %key.destination, %error, "UDP flow failed");
+                    self.close(registry, index);
                     return Ok(());
                 }
             };
@@ -533,7 +534,13 @@ mod tests {
         (poll, flows, peer, index)
     }
 
-    fn reply(flows: &mut Flows, peer: &std::net::UdpSocket, index: usize, payload: &[u8]) {
+    fn reply(
+        poll: &mio::Poll,
+        flows: &mut Flows,
+        peer: &std::net::UdpSocket,
+        index: usize,
+        payload: &[u8],
+    ) {
         peer.send_to(
             payload,
             (
@@ -542,7 +549,9 @@ mod tests {
             ),
         )
         .unwrap();
-        flows.socket_ready(flows.token(index, false)).unwrap();
+        flows
+            .socket_ready(poll.registry(), flows.token(index, false))
+            .unwrap();
     }
 
     fn outbound(flows: &mut Flows, peer: &std::net::UdpSocket, index: usize, payload: &[u8]) {
@@ -619,11 +628,13 @@ mod tests {
                 .unwrap();
         };
         reply(&resolver, &flows.slab[dns_index]);
-        flows.socket_ready(flows.token(dns_index, false)).unwrap();
+        flows
+            .socket_ready(poll.registry(), flows.token(dns_index, false))
+            .unwrap();
         let tunnel_index = flows.open(poll.registry(), tunnel_key).unwrap();
         reply(&tunnel, &flows.slab[tunnel_index]);
         flows
-            .socket_ready(flows.token(tunnel_index, false))
+            .socket_ready(poll.registry(), flows.token(tunnel_index, false))
             .unwrap();
     }
 
@@ -640,14 +651,20 @@ mod tests {
     fn unexpected_senders_are_dropped_and_opaque_traffic_still_forwards() {
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixDatagram;
-        let (_, mut flows, peer, index) = direct_flow();
+        let (poll, mut flows, peer, index) = direct_flow();
         outbound(
             &mut flows,
             &peer,
             index,
             &long(1, 0, b"original", b"client"),
         );
-        reply(&mut flows, &peer, index, &long(1, 0, b"client", b"server"));
+        reply(
+            &poll,
+            &mut flows,
+            &peer,
+            index,
+            &long(1, 0, b"client", b"server"),
+        );
         outbound(&mut flows, &peer, index, &short(b"server"));
         let generation = flows.observer.generation();
         let (tun, received) = UnixDatagram::pair().unwrap();
@@ -656,7 +673,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
         let stranger = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        reply(&mut flows, &stranger, index, &short(b"client"));
+        reply(&poll, &mut flows, &stranger, index, &short(b"client"));
         assert_eq!(flows.observer.generation(), generation);
         let mut frame = [0; 2048];
         let error = received.recv(&mut frame).unwrap_err();
@@ -665,7 +682,7 @@ mod tests {
             ErrorKind::WouldBlock | ErrorKind::TimedOut
         ));
         outbound(&mut flows, &peer, index, b"opaque request");
-        reply(&mut flows, &peer, index, b"opaque response");
+        reply(&poll, &mut flows, &peer, index, b"opaque response");
         let length = received.recv(&mut frame).unwrap();
         let datagram = packet::outbound(&frame[..length]).unwrap();
         assert_eq!(&frame[datagram.payload], b"opaque response");
@@ -691,23 +708,29 @@ mod tests {
 
     #[test]
     fn cid_changes_forward_without_invalidating_verified_generations() {
-        let (_, mut flows, peer, index) = direct_flow();
+        let (poll, mut flows, peer, index) = direct_flow();
         outbound(
             &mut flows,
             &peer,
             index,
             &long(1, 0, b"original", b"client"),
         );
-        reply(&mut flows, &peer, index, &long(1, 0, b"client", b"server"));
+        reply(
+            &poll,
+            &mut flows,
+            &peer,
+            index,
+            &long(1, 0, b"client", b"server"),
+        );
         outbound(&mut flows, &peer, index, &long(1, 2, b"server", b"client"));
         outbound(&mut flows, &peer, index, &short(b"server"));
-        reply(&mut flows, &peer, index, &short(b"client"));
+        reply(&poll, &mut flows, &peer, index, &short(b"client"));
         let verified = flows.observer.generation();
         assert_eq!(verified.attempts, 1);
         assert_eq!(verified.exchanges, 1);
         assert!(flows.observer.confirm(verified));
         outbound(&mut flows, &peer, index, &short(b"rotated"));
-        reply(&mut flows, &peer, index, &short(b"rotated"));
+        reply(&poll, &mut flows, &peer, index, &short(b"rotated"));
         assert!(flows.observer.pending(Duration::ZERO).is_none());
         outbound(
             &mut flows,

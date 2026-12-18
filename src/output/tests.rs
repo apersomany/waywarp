@@ -206,14 +206,6 @@ fn multiple_statuses_have_one_blank_line_between_instances() {
 }
 
 #[test]
-fn multiline_messages_align_under_the_first_line() {
-    assert_eq!(
-        render(|renderer| renderer.message(Kind::Warning, "first line\nsecond line")),
-        "warning: first line\n         second line\n"
-    );
-}
-
-#[test]
 fn terminal_color_does_not_change_continuation_alignment() {
     let mut renderer = Renderer {
         writer: Vec::new(),

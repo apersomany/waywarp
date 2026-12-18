@@ -70,6 +70,18 @@ fn aligned(length: usize) -> usize {
     (length + 3) & !3
 }
 
+fn advance(buffer: &[u8], length: usize) -> Result<&[u8], ()> {
+    let step = aligned(length);
+    if step > buffer.len() {
+        if length != buffer.len() {
+            return Err(());
+        }
+        Ok(&[])
+    } else {
+        Ok(&buffer[step..])
+    }
+}
+
 fn link_name(mut attributes: &[u8]) -> Result<Option<&[u8]>, ()> {
     while !attributes.is_empty() {
         if attributes.len() < 4 {
@@ -86,15 +98,7 @@ fn link_name(mut attributes: &[u8]) -> Result<Option<&[u8]>, ()> {
                 attribute[4..].strip_suffix(&[0]).unwrap_or(&attribute[4..]),
             ));
         }
-        let step = aligned(length);
-        if step > attributes.len() {
-            if length != attributes.len() {
-                return Err(());
-            }
-            attributes = &[];
-        } else {
-            attributes = &attributes[step..];
-        }
+        attributes = advance(attributes, length)?;
     }
     Ok(None)
 }
@@ -145,15 +149,10 @@ impl Tracker {
                 }
                 _ => {}
             }
-            let step = aligned(length);
-            if step > datagram.len() {
-                if length != datagram.len() {
-                    return self.invalidate();
-                }
-                datagram = &[];
-            } else {
-                datagram = &datagram[step..];
-            }
+            datagram = match advance(datagram, length) {
+                Ok(rest) => rest,
+                Err(()) => return self.invalidate(),
+            };
         }
         changed
     }
